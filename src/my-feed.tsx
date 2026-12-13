@@ -71,10 +71,22 @@ type VipSourceIdsStorage = {
   sourceIds: string[];
 };
 
+type StreamOption = {
+  id: string;
+  title: string;
+};
+
+type Folder = StreamOption & {
+  sources: StreamOption[];
+};
+
 type FeedViewProps = {
   defaultStreamId?: string;
   defaultStreamTitle?: string;
   enableStreamSelection?: boolean;
+  sources?: StreamOption[];
+  navigationTitle?: string;
+  initialToken?: string;
 };
 
 export type InoreaderArticle = {
@@ -748,11 +760,36 @@ function parseVipSourceIds(raw: string | undefined): Set<string> {
   }
 }
 
-export function FeedView({
-  defaultStreamId = ALL_FOLLOWED_STREAM_ID,
-  defaultStreamTitle = "All Followed Feeds",
-  enableStreamSelection = true,
-}: FeedViewProps) {
+function getFolderTitle(category: InoreaderCategory): string {
+  if (category.label?.trim()) {
+    return category.label.trim();
+  }
+  const marker = "/label/";
+  const index = category.id.indexOf(marker);
+  return index >= 0 ? decodeURIComponent(category.id.slice(index + marker.length)) : category.id;
+}
+
+function getFolders(subscriptions: InoreaderSubscription[]): Folder[] {
+  const folders = new Map<string, Folder>();
+
+  for (const subscription of subscriptions) {
+    for (const category of subscription.categories ?? []) {
+      if (!category.id.includes("/label/")) {
+        continue;
+      }
+      let folder = folders.get(category.id);
+      if (!folder) {
+        folder = { id: category.id, title: getFolderTitle(category), sources: [] };
+        folders.set(category.id, folder);
+      }
+      folder.sources.push({ id: subscription.id, title: subscription.title });
+    }
+  }
+
+  return [...folders.values()].sort((a, b) => a.title.localeCompare(b.title));
+}
+
+function useStablePreferences(): Preferences.MyFeed {
   const rawPreferences = getPreferenceValues<Preferences.MyFeed>();
   const preferences: Preferences.MyFeed = useMemo(
     () => ({
@@ -774,6 +811,198 @@ export function FeedView({
       rawPreferences.aiSummaryLanguage,
     ],
   );
+  return preferences;
+}
+
+function useInoreaderSession(initialToken?: string) {
+  const preferences = useStablePreferences();
+  const [token, setToken] = useState<string | undefined>(initialToken);
+  const [authError, setAuthError] = useState<string | undefined>(undefined);
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [hasCheckedStoredToken, setHasCheckedStoredToken] = useState(Boolean(initialToken));
+  const hasAttemptedAutoConnectRef = useRef(false);
+
+  const handleUnauthorized = useCallback(async () => {
+    setToken(undefined);
+    setAuthError("Your Inoreader session expired. Reconnect to continue.");
+    await oauthClient.removeTokens();
+  }, []);
+
+  const connect = useCallback(async () => {
+    setIsAuthenticating(true);
+    setAuthError(undefined);
+    try {
+      const nextToken = await getAccessToken(preferences, true);
+      if (!nextToken) {
+        throw new Error("Authentication did not return an access token.");
+      }
+      setToken(nextToken);
+      setAuthError(undefined);
+      await showToast({ style: Toast.Style.Success, title: "Connected to Inoreader" });
+    } catch (error) {
+      setAuthError(normalizeErrorMessage(error));
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Unable to connect to Inoreader",
+        message: normalizeErrorMessage(error),
+      });
+    } finally {
+      setIsAuthenticating(false);
+    }
+  }, [preferences]);
+
+  useEffect(() => {
+    if (initialToken) {
+      return;
+    }
+
+    let isMounted = true;
+
+    async function bootstrap() {
+      setIsAuthenticating(true);
+      try {
+        const existingToken = await getAccessToken(preferences, false);
+        if (isMounted && existingToken) {
+          setToken(existingToken);
+          setAuthError(undefined);
+        }
+      } catch (error) {
+        if (isMounted) {
+          setAuthError(normalizeErrorMessage(error));
+        }
+      } finally {
+        if (isMounted) {
+          setIsAuthenticating(false);
+          setHasCheckedStoredToken(true);
+        }
+      }
+    }
+
+    void bootstrap();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [initialToken, preferences]);
+
+  useEffect(() => {
+    if (!hasCheckedStoredToken || token || isAuthenticating || authError || hasAttemptedAutoConnectRef.current) {
+      return;
+    }
+    hasAttemptedAutoConnectRef.current = true;
+    void connect();
+  }, [authError, connect, hasCheckedStoredToken, isAuthenticating, token]);
+
+  return { preferences, token, authError, isAuthenticating, hasCheckedStoredToken, connect, handleUnauthorized };
+}
+
+function useSubscriptions(token: string | undefined, handleUnauthorized: () => Promise<void>) {
+  const [subscriptions, setSubscriptions] = useState<InoreaderSubscription[]>([]);
+  const [isLoadingSubscriptions, setIsLoadingSubscriptions] = useState(false);
+
+  const loadSubscriptions = useCallback(
+    async (options?: { force?: boolean }) => {
+      if (!token) {
+        return;
+      }
+
+      setIsLoadingSubscriptions(true);
+      try {
+        if (!options?.force) {
+          const cachedValue = await LocalStorage.getItem<string>(SUBSCRIPTION_CACHE_KEY);
+          if (cachedValue) {
+            try {
+              const parsed = JSON.parse(cachedValue) as SubscriptionCacheEntry;
+              if (
+                parsed?.updatedAt &&
+                Array.isArray(parsed.subscriptions) &&
+                Date.now() - parsed.updatedAt < SUBSCRIPTION_CACHE_TTL_MS
+              ) {
+                setSubscriptions(parsed.subscriptions);
+                return;
+              }
+            } catch {
+              // Ignore malformed cache and fetch a fresh value.
+            }
+          }
+        }
+
+        const response = await requestJson<SubscriptionListResponse>(token, "/subscription/list");
+        const nextSubscriptions = [...(response.subscriptions ?? [])].sort((a, b) => a.title.localeCompare(b.title));
+        setSubscriptions(nextSubscriptions);
+        const cacheEntry: SubscriptionCacheEntry = {
+          updatedAt: Date.now(),
+          subscriptions: nextSubscriptions,
+        };
+        await LocalStorage.setItem(SUBSCRIPTION_CACHE_KEY, JSON.stringify(cacheEntry));
+      } catch (error) {
+        if (isUnauthorized(error)) {
+          await handleUnauthorized();
+        }
+        await showToast({
+          style: Toast.Style.Failure,
+          title: "Unable to load followed feeds",
+          message: normalizeErrorMessage(error),
+        });
+      } finally {
+        setIsLoadingSubscriptions(false);
+      }
+    },
+    [handleUnauthorized, token],
+  );
+
+  useEffect(() => {
+    if (!token) {
+      return;
+    }
+    void loadSubscriptions();
+  }, [loadSubscriptions, token]);
+
+  return { subscriptions, isLoadingSubscriptions, loadSubscriptions };
+}
+
+function ConnectView({
+  authError,
+  isAuthenticating,
+  connect,
+}: {
+  authError?: string;
+  isAuthenticating: boolean;
+  connect: () => Promise<void>;
+}) {
+  const markdown = [
+    "## Connect Inoreader",
+    "",
+    "Opening OAuth connection...",
+    "",
+    authError ? `Error: ${authError}` : "Authorize Inoreader in your browser to continue.",
+  ].join("\n");
+
+  return (
+    <Detail
+      isLoading={isAuthenticating}
+      markdown={markdown}
+      actions={
+        <ActionPanel>
+          <Action title="Connect Inoreader" icon={Icon.Link} onAction={connect} />
+          <Action title="Open Extension Preferences" icon={Icon.Gear} onAction={openExtensionPreferences} />
+        </ActionPanel>
+      }
+    />
+  );
+}
+
+export function FeedView({
+  defaultStreamId = ALL_FOLLOWED_STREAM_ID,
+  defaultStreamTitle = "All Followed Feeds",
+  enableStreamSelection = true,
+  sources = [],
+  navigationTitle,
+  initialToken,
+}: FeedViewProps) {
+  const { preferences, token, authError, isAuthenticating, hasCheckedStoredToken, connect, handleUnauthorized } =
+    useInoreaderSession(initialToken);
+  const { subscriptions, loadSubscriptions } = useSubscriptions(token, handleUnauthorized);
   const pageSize = useMemo(() => {
     const parsed = Number.parseInt(preferences.itemsPerPage, 10);
     if (Number.isNaN(parsed)) {
@@ -782,12 +1011,6 @@ export function FeedView({
     return Math.max(1, Math.min(100, parsed));
   }, [preferences.itemsPerPage]);
 
-  const [token, setToken] = useState<string | undefined>(undefined);
-  const [authError, setAuthError] = useState<string | undefined>(undefined);
-  const [isAuthenticating, setIsAuthenticating] = useState(false);
-  const [hasCheckedStoredToken, setHasCheckedStoredToken] = useState(false);
-
-  const [subscriptions, setSubscriptions] = useState<InoreaderSubscription[]>([]);
   const [selectedStreamId, setSelectedStreamId] = useState<string>(defaultStreamId);
   const [vipSourceIds, setVipSourceIds] = useState<Set<string>>(new Set());
   const [hasLoadedVipSourceIds, setHasLoadedVipSourceIds] = useState(false);
@@ -799,14 +1022,7 @@ export function FeedView({
 
   const requestVersionRef = useRef(0);
   const continuationRef = useRef<string | undefined>(undefined);
-  const hasAttemptedAutoConnectRef = useRef(false);
   const loadItemsDebounceTimerRef = useRef<NodeJS.Timeout | undefined>(undefined);
-
-  const handleUnauthorized = useCallback(async () => {
-    setToken(undefined);
-    setAuthError("Your Inoreader session expired. Reconnect to continue.");
-    await oauthClient.removeTokens();
-  }, []);
 
   const persistVipSourceIds = useCallback(async (nextVipSourceIds: Set<string>) => {
     const payload: VipSourceIdsStorage = {
@@ -871,77 +1087,6 @@ export function FeedView({
       }
     },
     [persistVipSourceIds, vipSourceIds],
-  );
-
-  const connect = useCallback(async () => {
-    setIsAuthenticating(true);
-    setAuthError(undefined);
-    try {
-      const nextToken = await getAccessToken(preferences, true);
-      if (!nextToken) {
-        throw new Error("Authentication did not return an access token.");
-      }
-      setToken(nextToken);
-      setAuthError(undefined);
-      await showToast({ style: Toast.Style.Success, title: "Connected to Inoreader" });
-    } catch (error) {
-      setAuthError(normalizeErrorMessage(error));
-      await showToast({
-        style: Toast.Style.Failure,
-        title: "Unable to connect to Inoreader",
-        message: normalizeErrorMessage(error),
-      });
-    } finally {
-      setIsAuthenticating(false);
-    }
-  }, [preferences]);
-
-  const loadSubscriptions = useCallback(
-    async (options?: { force?: boolean }) => {
-      if (!token) {
-        return;
-      }
-
-      try {
-        if (!options?.force) {
-          const cachedValue = await LocalStorage.getItem<string>(SUBSCRIPTION_CACHE_KEY);
-          if (cachedValue) {
-            try {
-              const parsed = JSON.parse(cachedValue) as SubscriptionCacheEntry;
-              if (
-                parsed?.updatedAt &&
-                Array.isArray(parsed.subscriptions) &&
-                Date.now() - parsed.updatedAt < SUBSCRIPTION_CACHE_TTL_MS
-              ) {
-                setSubscriptions(parsed.subscriptions);
-                return;
-              }
-            } catch {
-              // Ignore malformed cache and fetch a fresh value.
-            }
-          }
-        }
-
-        const response = await requestJson<SubscriptionListResponse>(token, "/subscription/list");
-        const nextSubscriptions = [...(response.subscriptions ?? [])].sort((a, b) => a.title.localeCompare(b.title));
-        setSubscriptions(nextSubscriptions);
-        const cacheEntry: SubscriptionCacheEntry = {
-          updatedAt: Date.now(),
-          subscriptions: nextSubscriptions,
-        };
-        await LocalStorage.setItem(SUBSCRIPTION_CACHE_KEY, JSON.stringify(cacheEntry));
-      } catch (error) {
-        if (isUnauthorized(error)) {
-          await handleUnauthorized();
-        }
-        await showToast({
-          style: Toast.Style.Failure,
-          title: "Unable to load followed feeds",
-          message: normalizeErrorMessage(error),
-        });
-      }
-    },
-    [handleUnauthorized, token],
   );
 
   const loadItems = useCallback(
@@ -1106,44 +1251,6 @@ export function FeedView({
   useEffect(() => {
     let isMounted = true;
 
-    async function bootstrap() {
-      setIsAuthenticating(true);
-      try {
-        const existingToken = await getAccessToken(preferences, false);
-        if (isMounted && existingToken) {
-          setToken(existingToken);
-          setAuthError(undefined);
-        }
-      } catch (error) {
-        if (isMounted) {
-          setAuthError(normalizeErrorMessage(error));
-        }
-      } finally {
-        if (isMounted) {
-          setIsAuthenticating(false);
-          setHasCheckedStoredToken(true);
-        }
-      }
-    }
-
-    void bootstrap();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [preferences]);
-
-  useEffect(() => {
-    if (!hasCheckedStoredToken || token || isAuthenticating || authError || hasAttemptedAutoConnectRef.current) {
-      return;
-    }
-    hasAttemptedAutoConnectRef.current = true;
-    void connect();
-  }, [authError, connect, hasCheckedStoredToken, isAuthenticating, token]);
-
-  useEffect(() => {
-    let isMounted = true;
-
     async function loadVipSources() {
       try {
         const raw = await LocalStorage.getItem<string>(VIP_SOURCE_IDS_STORAGE_KEY);
@@ -1176,13 +1283,6 @@ export function FeedView({
     if (!token) {
       return;
     }
-    void loadSubscriptions();
-  }, [loadSubscriptions, token]);
-
-  useEffect(() => {
-    if (!token) {
-      return;
-    }
     setItems([]);
     continuationRef.current = undefined;
     setContinuation(undefined);
@@ -1200,22 +1300,10 @@ export function FeedView({
     };
   }, [loadItems, selectedStreamId, token]);
 
-  const streamIdsInCurrentList = useMemo(() => {
-    return new Set(
-      items.map((item) => item.origin?.streamId).filter((streamId): streamId is string => Boolean(streamId)),
-    );
-  }, [items]);
-
-  const streamOptions = useMemo(() => {
-    const filteredSubscriptions = subscriptions.filter(
-      (subscription) => streamIdsInCurrentList.has(subscription.id) || subscription.id === selectedStreamId,
-    );
-
-    return [
-      { id: defaultStreamId, title: defaultStreamTitle },
-      ...filteredSubscriptions.map((subscription) => ({ id: subscription.id, title: subscription.title })),
-    ];
-  }, [defaultStreamId, defaultStreamTitle, selectedStreamId, streamIdsInCurrentList, subscriptions]);
+  const streamOptions = useMemo(
+    () => [{ id: defaultStreamId, title: defaultStreamTitle }, ...sources],
+    [defaultStreamId, defaultStreamTitle, sources],
+  );
 
   const subscriptionIconByStreamId = useMemo(() => {
     return new Map(
@@ -1302,7 +1390,6 @@ export function FeedView({
                 <Action.Push
                   title="AI Summary"
                   icon={Icon.Stars}
-                  shortcut={{ modifiers: ["cmd"], key: "arrowRight" }}
                   target={<AISummaryArticleDetail item={item} />}
                 />
               ) : null}
@@ -1329,13 +1416,13 @@ export function FeedView({
               <Action
                 title="Mark This Item as Read"
                 icon={Icon.CheckCircle}
-                shortcut={{ modifiers: ["opt"], key: "r" }}
+                shortcut={{ modifiers: ["cmd"], key: "r" }}
                 onAction={() => void markItemAsRead(item)}
               />
               <Action
                 title="Mark All as Read"
                 icon={Icon.Checkmark}
-                shortcut={{ modifiers: ["cmd"], key: "r" }}
+                shortcut={{ modifiers: ["cmd", "shift"], key: "r" }}
                 onAction={() => void markCurrentStreamAsRead()}
               />
               <Action title="Refresh" icon={Icon.ArrowClockwise} onAction={() => void loadItems(true)} />
@@ -1344,8 +1431,6 @@ export function FeedView({
                 icon={Icon.List}
                 onAction={() => void loadSubscriptions({ force: true })}
               />
-              <Action title="Reconnect Inoreader" icon={Icon.Link} onAction={connect} />
-              <Action title="Open Extension Preferences" icon={Icon.Gear} onAction={openExtensionPreferences} />
             </ActionPanel>
           }
         />
@@ -1372,35 +1457,17 @@ export function FeedView({
   }
 
   if (!token) {
-    const markdown = [
-      "## Connect Inoreader",
-      "",
-      "Opening OAuth connection...",
-      "",
-      authError ? `Error: ${authError}` : "Authorize Inoreader in your browser to continue.",
-    ].join("\n");
-
-    return (
-      <Detail
-        isLoading={isAuthenticating}
-        markdown={markdown}
-        actions={
-          <ActionPanel>
-            <Action title="Connect Inoreader" icon={Icon.Link} onAction={connect} />
-            <Action title="Open Extension Preferences" icon={Icon.Gear} onAction={openExtensionPreferences} />
-          </ActionPanel>
-        }
-      />
-    );
+    return <ConnectView authError={authError} isAuthenticating={isAuthenticating} connect={connect} />;
   }
 
   return (
     <List
+      navigationTitle={navigationTitle}
       isLoading={isLoading || isLoadingMore || isAuthenticating}
       searchBarPlaceholder="Search articles"
       searchBarAccessory={
         enableStreamSelection ? (
-          <List.Dropdown tooltip="Followed Feed" storeValue onChange={setSelectedStreamId} value={selectedStreamId}>
+          <List.Dropdown tooltip="Source" onChange={setSelectedStreamId} value={selectedStreamId}>
             {streamOptions.map((stream) => (
               <List.Dropdown.Item key={stream.id} title={stream.title} value={stream.id} />
             ))}
@@ -1426,5 +1493,67 @@ export function FeedView({
 }
 
 export default function Command() {
-  return <FeedView />;
+  const { token, authError, isAuthenticating, hasCheckedStoredToken, connect, handleUnauthorized } =
+    useInoreaderSession();
+  const { subscriptions, isLoadingSubscriptions, loadSubscriptions } = useSubscriptions(token, handleUnauthorized);
+  const folders = useMemo(() => getFolders(subscriptions), [subscriptions]);
+  const allSources = useMemo(
+    () => subscriptions.map((subscription) => ({ id: subscription.id, title: subscription.title })),
+    [subscriptions],
+  );
+
+  if (!hasCheckedStoredToken) {
+    return <List isLoading searchBarPlaceholder="Loading Inoreader..." />;
+  }
+
+  if (!token) {
+    return <ConnectView authError={authError} isAuthenticating={isAuthenticating} connect={connect} />;
+  }
+
+  const sharedActions = (
+    <>
+      <Action
+        title="Reload Folders"
+        icon={Icon.ArrowClockwise}
+        shortcut={{ modifiers: ["cmd"], key: "r" }}
+        onAction={() => void loadSubscriptions({ force: true })}
+      />
+    </>
+  );
+
+  const renderStreamItem = (stream: StreamOption, streamSources: StreamOption[], icon: Image.ImageLike) => (
+    <List.Item
+      key={stream.id}
+      icon={icon}
+      title={stream.title}
+      accessories={[{ text: `${streamSources.length} ${streamSources.length === 1 ? "source" : "sources"}` }]}
+      actions={
+        <ActionPanel>
+          <Action.Push
+            title="Show Articles"
+            icon={Icon.ArrowRight}
+            target={
+              <FeedView
+                initialToken={token}
+                defaultStreamId={stream.id}
+                defaultStreamTitle={`All in ${stream.title}`}
+                sources={streamSources}
+                navigationTitle={stream.title}
+              />
+            }
+          />
+          {sharedActions}
+        </ActionPanel>
+      }
+    />
+  );
+
+  return (
+    <List isLoading={isLoadingSubscriptions || isAuthenticating} searchBarPlaceholder="Search folders">
+      {renderStreamItem({ id: ALL_FOLLOWED_STREAM_ID, title: "All Articles" }, allSources, Icon.Tray)}
+      <List.Section title="Folders">
+        {folders.map((folder) => renderStreamItem(folder, folder.sources, Icon.Folder))}
+      </List.Section>
+    </List>
+  );
 }

@@ -29,13 +29,6 @@
       "mode": "view"
     },
     {
-      "name": "sources",
-      "title": "Sources",
-      "subtitle": "Inoreader RSS Feed",
-      "description": "View followed sources with VIP management and folder filters",
-      "mode": "view"
-    },
-    {
       "name": "executive-summary",
       "title": "Executive Summary",
       "subtitle": "AI recap of unread articles",
@@ -132,7 +125,7 @@
     "typescript": "^5.8.2"
   },
   "scripts": {
-    "build": "ray build",
+    "build": "ray build -e dist",
     "dev": "ray develop",
     "fix-lint": "ray lint --fix",
     "lint": "ray lint",

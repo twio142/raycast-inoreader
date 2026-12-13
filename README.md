@@ -8,9 +8,8 @@ This extension is only usable for users with an **Inoreader Pro** subscription, 
 
 ## Available Commands
 
-- `My Feed` (Articles command): browse feed articles with fast keyboard actions.
+- `My Feed`: start from your folders, open one to see its latest articles, and filter by source from the search bar dropdown.
 - `Saved Articles`: view saved articles.
-- `Sources`: browse followed sources and manage VIP/non-VIP status.
 - `Executive Summary`: generate an AI executive brief from your unread feed items.
 
 ## Current Features
@@ -20,10 +19,10 @@ This extension is only usable for users with an **Inoreader Pro** subscription, 
 - Mark the current stream as read (`Mark All as Read`).
 - Generate an AI summary from the full article page (`AI Summary`).
 - Generate an AI executive brief from unread feed items (`Executive Summary`).
-- Manage VIP status directly from `Sources`:
+- Manage VIP status from any article in `My Feed`:
   - `Add Source as VIP`
   - `Remove Source from VIP`
-- Articles from VIP sources are grouped in a dedicated `VIP` section in the Articles command.
+- Articles from VIP sources are grouped in a dedicated `VIP` section in `My Feed`.
 
 ## Executive Summary
 
